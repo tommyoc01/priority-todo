@@ -2,7 +2,7 @@
   "name": "Priority To-Do",
   "short_name": "To-Do",
   "description": "To-do list sorted by urgent and important, with automatic due dates.",
-  "id": "./",
+  "id": "/priority-todo/",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

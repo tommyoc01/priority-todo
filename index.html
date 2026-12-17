@@ -56,6 +56,7 @@
   li { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 10px;
        background: var(--card); border: 1px solid var(--border); border-left: 5px solid; }
   li .title { flex: 1; word-break: break-word; }
+  .src { display: block; font-size: 11px; color: var(--muted); margin-top: 1px; }
   li.done .title { text-decoration: line-through; color: var(--muted); }
   li input[type=checkbox] { width: 18px; height: 18px; cursor: pointer; }
   .due { font-size: 12px; white-space: nowrap; padding: 2px 8px; border-radius: 999px; background: var(--bg); color: var(--muted); }
@@ -218,10 +219,12 @@ function idb(mode, fn) {
     req.onupgradeneeded = () => req.result.createObjectStore('kv');
     req.onerror = () => reject(req.error);
     req.onsuccess = () => {
-      const tx = req.result.transaction('kv', mode);
-      const r = fn(tx.objectStore('kv'));
-      tx.oncomplete = () => resolve(r && r.result);
-      tx.onerror = () => reject(tx.error);
+      try {
+        const tx = req.result.transaction('kv', mode);
+        const r = fn(tx.objectStore('kv'));
+        tx.oncomplete = () => resolve(r && r.result);
+        tx.onerror = () => reject(tx.error);
+      } catch (e) { reject(e); }
     };
   });
 }
@@ -231,14 +234,47 @@ const handleStore = {
   clear: () => idb('readwrite', s => s.delete('fileHandle')),
 };
 
+// Other programs (e.g. Claude adding tasks from meeting notes) may add tasks to the backup file.
+// fileSeenAt is the file's savedAt as this app last read or wrote it; if it has changed,
+// new tasks in the file are merged in before the app writes, so they are never overwritten.
+let fileSeenAt = null;
+let deletedIds = new Set();   // tasks deleted here since the last write, so a merge doesn't bring them back
+let skipMergeOnce = false;    // set by Import backup, which replaces the whole list on purpose
+
+function mergeFromFile(data) {
+  const have = new Set(tasks.map(t => t.id));
+  const added = data.tasks.filter(t => t && t.id && !have.has(t.id) && !deletedIds.has(t.id));
+  if (added.length) { tasks.push(...added); render(); }
+  return added.length;
+}
+
 async function writeFileNow() {
+  if (!skipMergeOnce) {
+    const data = await readFileData().catch(() => null);
+    if (data && data.savedAt !== fileSeenAt) mergeFromFile(data);
+  }
+  skipMergeOnce = false;
+  savedAt = savedAt || new Date().toISOString();
+  saveLocal();
   const w = await fileHandle.createWritable();
   await w.write(backupJSON());
   await w.close();
+  fileSeenAt = savedAt;
+  deletedIds.clear();
   lastFileWrite = new Date();
   fileState = 'ok'; fileError = '';
   renderSync();
 }
+// When the app window comes back into focus, pick up tasks added to the file from outside.
+async function checkFileForChanges() {
+  if (!fileHandle || fileState !== 'ok') return;
+  try {
+    const data = await readFileData();
+    if (data && data.savedAt !== fileSeenAt && mergeFromFile(data)) save();
+    else if (data) fileSeenAt = data.savedAt;
+  } catch (e) { fileState = 'error'; fileError = e.message; renderSync(); }
+}
+
 // Writes run one at a time, in order; a failed write doesn't block later ones.
 function enqueueWrite() {
   writeChain = writeChain.catch(() => {}).then(writeFileNow);
@@ -269,6 +305,7 @@ async function syncWithFile({ askIfConflict }) {
       saveLocal(); render();
     }
   }
+  fileSeenAt = data ? data.savedAt : null;   // the choice above is final; don't merge the other copy back in
   fileState = 'ok';
   await enqueueWrite();
 }
@@ -387,7 +424,7 @@ function render() {
       const due = fmtDue(t.due);
       li.innerHTML = `
         <input type="checkbox" ${t.done ? 'checked' : ''} title="Mark complete">
-        <span class="title">${esc(t.title)}</span>
+        <span class="title">${esc(t.title)}${t.source ? `<span class="src">${esc(t.source)}</span>` : ''}</span>
         ${due ? `<span class="due ${t.done ? '' : due.cls}">${due.text}</span>` : ''}
         <select class="move" title="Change priority">
           ${[1,2,3,4].map(o => `<option value="${o}" ${o === g ? 'selected' : ''}>${GROUPS[o].name}</option>`).join('')}
@@ -402,7 +439,7 @@ function render() {
         save(); render();
       };
       li.querySelector('.icon').onclick = () => {
-        if (confirm(`Delete "${t.title}"?`)) { tasks = tasks.filter(x => x !== t); save(); render(); }
+        if (confirm(`Delete "${t.title}"?`)) { deletedIds.add(t.id); tasks = tasks.filter(x => x !== t); save(); render(); }
       };
       ul.appendChild(li);
     }
@@ -449,7 +486,10 @@ form.addEventListener('submit', e => {
 // ---- Footer actions ----
 document.getElementById('clearDone').onclick = () => {
   const n = tasks.filter(t => t.done).length;
-  if (n && confirm(`Remove ${n} completed task(s)?`)) { tasks = tasks.filter(t => !t.done); save(); render(); }
+  if (n && confirm(`Remove ${n} completed task(s)?`)) {
+    tasks.filter(t => t.done).forEach(t => deletedIds.add(t.id));
+    tasks = tasks.filter(t => !t.done); save(); render();
+  }
 };
 document.getElementById('exportBtn').onclick = () => {
   const blob = new Blob([backupJSON()], { type: 'application/json' });
@@ -465,13 +505,14 @@ document.getElementById('importFile').onchange = async e => {
   try {
     const data = parseBackup(await file.text());
     if (!data) throw new Error('The file is empty');
-    if (confirm(`Replace current list with ${data.tasks.length} task(s) from backup?`)) { tasks = data.tasks; save(); render(); }
+    if (confirm(`Replace current list with ${data.tasks.length} task(s) from backup?`)) { tasks = data.tasks; skipMergeOnce = true; save(); render(); }
   } catch (err) { alert('Import failed: ' + err.message); }
   e.target.value = '';
 };
 
 // Refresh "today/overdue" labels when the day rolls over or the tab regains focus
-document.addEventListener('visibilitychange', () => { if (!document.hidden) { render(); updatePreview(); } });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { render(); updatePreview(); checkFileForChanges(); } });
+window.addEventListener('focus', checkFileForChanges);
 setInterval(updatePreview, 60000);
 
 updatePreview();
